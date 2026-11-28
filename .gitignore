@@ -3,3 +3,5 @@ models/
 __pycache__/
 .DS_Store
 会話ログ_*.md
+build/
+dist/
