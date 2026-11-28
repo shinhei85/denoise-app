@@ -17,8 +17,10 @@ METHODS = {
     "bilateral": "バイラテラル（エッジ保持）",
     "median": "メディアン（ごま塩ノイズ向け）",
     "gaussian": "ガウシアン（軽い平滑化）",
+    "none": "なし（拡大だけ行う）",
 }
 AI_METHODS = {"ai_psnr", "ai_gan"}
+SCALES = {1: "しない", 2: "2 倍", 4: "4 倍"}  # AI 超解像（Real-ESRGAN）の倍率
 
 
 def decode_image(data: bytes) -> np.ndarray:
@@ -87,7 +89,9 @@ def denoise(
     if img.ndim == 3 and img.shape[2] == 4:
         img, alpha = img[:, :, :3], img[:, :, 3]
 
-    if method in AI_METHODS:
+    if method == "none":
+        out = img.copy()
+    elif method in AI_METHODS:
         from ai_denoise import denoise_ai  # PyTorch の読み込みは重いので必要になってから
 
         out = denoise_ai(img, method, device, threads, progress, cancel)
@@ -95,6 +99,44 @@ def denoise(
         out = _parallel(img, threads, lambda part: _filter(part, method, strength, high_quality))
 
     if alpha is not None:
+        out = np.dstack([out, alpha])
+    return out
+
+
+def process(
+    img: np.ndarray,
+    method: str = "nlm",
+    strength: int = 10,
+    high_quality: bool = False,
+    threads: int = MAX_THREADS,
+    device: str = "mps",
+    scale: int = 1,
+    progress=None,
+    cancel=None,
+) -> np.ndarray:
+    """ノイズを除去し、scale > 1 なら続けて AI 超解像で拡大する。
+
+    progress(stage, done, total): stage は "denoise" または "upscale"。
+    PNG のアルファチャンネルは AI ではなくバイキュービック補間で拡大する。
+    """
+    if scale not in SCALES:
+        raise ValueError(f"対応していない倍率: {scale}")
+
+    def stage(name):
+        return (lambda done, total: progress(name, done, total)) if progress else None
+
+    out = denoise(img, method, strength, high_quality, threads, device, stage("denoise"), cancel)
+    if scale == 1:
+        return out
+
+    from ai_denoise import upscale_ai
+
+    alpha = None
+    if out.ndim == 3 and out.shape[2] == 4:
+        out, alpha = out[:, :, :3], out[:, :, 3]
+    out = upscale_ai(out, scale, device, threads, stage("upscale"), cancel)
+    if alpha is not None:
+        alpha = cv2.resize(alpha, (out.shape[1], out.shape[0]), interpolation=cv2.INTER_CUBIC)
         out = np.dstack([out, alpha])
     return out
 
