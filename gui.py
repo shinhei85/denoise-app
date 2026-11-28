@@ -47,6 +47,10 @@ class App:
         self._debounce = None
         self._photos: dict[int, ImageTk.PhotoImage] = {}  # GC 防止
         self.center = (0.5, 0.5)  # 拡大プレビューで表示する位置（画像に対する割合）
+        self.split = 0.5  # スライダー表示の境界の位置（画像の幅に対する割合）
+        self._views = (None, None)  # 表示用の (元画像, 処理後)。PIL 画像
+        self._crop = None  # 等倍表示で切り出している元画像の (幅, 高さ)
+        self._origin = (0, 0)  # スライダー表示で画像を置いた位置
 
         self.devices = devices()
         self.method = tk.StringVar(value="ai_psnr")
@@ -54,6 +58,8 @@ class App:
         self.high_quality = tk.BooleanVar(value=False)
         self.scale = tk.IntVar(value=1)
         self.zoom = tk.BooleanVar(value=True)
+        self.view = tk.StringVar(value="side")
+        self.hint = tk.StringVar()
         self.threads = tk.IntVar(value=MAX_THREADS)
         self.device = tk.StringVar(value=next(iter(self.devices)))
         self.jpeg_quality = tk.IntVar(value=95)
@@ -66,6 +72,7 @@ class App:
             var.trace_add("write", lambda *_: self._schedule_preview())
         for var in (self.scale, self.zoom):
             var.trace_add("write", lambda *_: self._display())
+        self.view.trace_add("write", lambda *_: self._set_view())
         root.after(50, self._poll_events)
 
     # ---------- UI 構築 ----------
@@ -94,7 +101,7 @@ class App:
         for s, label in SCALES.items():
             ttk.Radiobutton(row, text=label, value=s, variable=self.scale).pack(side=tk.LEFT)
         ttk.Checkbutton(
-            side, text="拡大時は一部を等倍で表示（クリックで移動）", variable=self.zoom
+            side, text="拡大時は一部を等倍で表示", variable=self.zoom
         ).pack(anchor=tk.W)
 
         ttk.Separator(side).pack(fill=tk.X, pady=10)
@@ -123,19 +130,31 @@ class App:
 
         main = ttk.Frame(self.root, padding=10)
         main.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        bar = ttk.Frame(main)
+        bar.grid(row=0, column=0, columnspan=2, pady=(0, 6))
+        for key, label in (("side", "並べて表示"), ("slider", "スライダーで比較")):
+            ttk.Radiobutton(bar, text=label, value=key, variable=self.view).pack(side=tk.LEFT)
+        ttk.Label(bar, textvariable=self.hint, foreground="gray").pack(side=tk.LEFT, padx=(12, 0))
+
         self.titles, self.canvases = [], []
         for col in range(2):
             title = ttk.Label(main, font=("", 14, "bold"))
-            title.grid(row=0, column=col)
+            title.grid(row=1, column=col)
             label = ttk.Label(main, relief=tk.SUNKEN, anchor=tk.CENTER)
-            label.grid(row=1, column=col, padx=6, sticky="nsew")
+            label.grid(row=2, column=col, padx=6, sticky="nsew")
             label.bind("<Button-1>", self._on_click)
             self.titles.append(title)
             self.canvases.append(label)
             main.columnconfigure(col, weight=1)
-        main.rowconfigure(1, weight=1)
-        ttk.Label(main, textvariable=self.status).grid(row=2, column=0, columnspan=2, pady=(8, 0))
-        self._display()
+        # スライダー表示: 1 枚の画像の左側に元画像、右側に処理後を重ねる
+        self.compare = tk.Canvas(main, highlightthickness=1, highlightbackground="gray", cursor="sb_h_double_arrow")
+        self.compare.bind("<Button-1>", self._on_drag)
+        self.compare.bind("<B1-Motion>", self._on_drag)
+        self.compare.bind("<Double-Button-1>", self._on_click)
+        self.compare.bind("<Configure>", lambda _: self._display())
+        main.rowconfigure(2, weight=1)
+        ttk.Label(main, textvariable=self.status).grid(row=3, column=0, columnspan=2, pady=(8, 0))
+        self._set_view()
 
     def _slider(self, parent, text, var, lo, hi):
         row = ttk.Frame(parent)
@@ -276,61 +295,138 @@ class App:
         scale = int(self.scale.get())
         return scale if self.zoom.get() and scale > 1 and self.original is not None else 0
 
+    def _set_view(self):
+        """「並べて表示」と「スライダーで比較」を切り替える。"""
+        if self.view.get() == "slider":
+            for label in self.canvases:
+                label.grid_remove()
+            self.compare.grid(row=2, column=0, columnspan=2, padx=6, sticky="nsew")
+        else:
+            self.compare.grid_remove()
+            for label in self.canvases:
+                label.grid()
+        self._display()
+
+    def _box(self) -> tuple[int, int]:
+        """プレビュー 1 枚に使える大きさ。スライダー表示ではキャンバスいっぱいに使う。"""
+        if self.view.get() == "slider":
+            w, h = self.compare.winfo_width() - 4, self.compare.winfo_height() - 4
+            if w > 50 and h > 50:
+                return w, h
+        return PREVIEW_SIZE, PREVIEW_SIZE
+
     def _display(self):
         """元画像と処理結果を表示する。拡大時は同じ範囲を切り出して等倍で比べる。"""
         s = self._zoom_scale()
+        slider = self.view.get() == "slider"
         if s:
             self.titles[0].configure(text="元画像（一部・従来の拡大）")
             self.titles[1].configure(text=f"AI で {s} 倍に拡大（一部・等倍）")
         else:
             self.titles[0].configure(text="元画像")
             self.titles[1].configure(text="処理後")
+        if slider:
+            self.titles[0].configure(text="◀ " + self.titles[0].cget("text"))
+            self.titles[1].configure(text=self.titles[1].cget("text") + " ▶")
+            self.hint.set("ドラッグで境界を移動" + ("・ダブルクリックで表示位置を移動" if s else ""))
+        else:
+            self.hint.set("クリックで表示位置を移動" if s else "")
         if self.original is None:
             return
 
         result = self.result
         if result is not None and result.shape[0] != self.original.shape[0] * int(self.scale.get()):
             result = None  # 倍率を切り替えた直後など、表示の倍率と合わない古い結果
-        if not s:
-            self._set_image(0, self.original, thumbnail=True)
-            self._set_image(1, result, thumbnail=True)
-            return
-
+        box_w, box_h = self._box()
         h, w = self.original.shape[:2]
-        # 原寸で切り出す範囲（元画像の画素数）。拡大後に PREVIEW_SIZE 四方になる
-        ch, cw = min(h, PREVIEW_SIZE // s), min(w, PREVIEW_SIZE // s)
-        y0 = min(max(0, round(self.center[1] * h - ch / 2)), h - ch)
-        x0 = min(max(0, round(self.center[0] * w - cw / 2)), w - cw)
-        crop = self.original[y0 : y0 + ch, x0 : x0 + cw]
-        bicubic = cv2.resize(crop, (cw * s, ch * s), interpolation=cv2.INTER_CUBIC)
-        self._set_image(0, bicubic)
-        if result is not None:
-            result = result[y0 * s : (y0 + ch) * s, x0 * s : (x0 + cw) * s]
-        self._set_image(1, result)
+        if not s:
+            # 全体表示: 枠に収まる大きさにする。AI で拡大したときは拡大後の大きさまで大きく表示し、
+            # 元画像はそれに合わせて従来の方法で拡大する
+            r = min(box_w / w, box_h / h, float(self.scale.get()))
+            size = (max(1, round(w * r)), max(1, round(h * r)))
+            interp = cv2.INTER_AREA if r <= 1 else cv2.INTER_CUBIC
+            left = cv2.resize(self.original, size, interpolation=interp)
+            if result is not None:
+                result = cv2.resize(result, size, interpolation=cv2.INTER_AREA)
+            self._crop = None
+        else:
+            # 原寸で切り出す範囲（元画像の画素数）。拡大後にちょうど枠に収まる
+            ch, cw = min(h, box_h // s), min(w, box_w // s)
+            y0 = min(max(0, round(self.center[1] * h - ch / 2)), h - ch)
+            x0 = min(max(0, round(self.center[0] * w - cw / 2)), w - cw)
+            crop = self.original[y0 : y0 + ch, x0 : x0 + cw]
+            left = cv2.resize(crop, (cw * s, ch * s), interpolation=cv2.INTER_CUBIC)
+            if result is not None:
+                result = result[y0 * s : (y0 + ch) * s, x0 * s : (x0 + cw) * s]
+            self._crop = (cw, ch)
 
-    def _set_image(self, idx: int, img, thumbnail: bool = False):
-        if img is None:
+        self._views = (_to_pil(left), None if result is None else _to_pil(result))
+        if slider:
+            self._render_compare()
+        else:
+            for idx, view in enumerate(self._views):
+                self._set_image(idx, view)
+
+    def _set_image(self, idx: int, pil):
+        if pil is None:
             self._photos.pop(idx, None)
             self.canvases[idx].configure(image="")
             return
-        pil = Image.fromarray(to_rgb(img))
-        if thumbnail:
-            pil.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
         self._photos[idx] = ImageTk.PhotoImage(pil)
         self.canvases[idx].configure(image=self._photos[idx])
+
+    def _compose(self) -> Image.Image | None:
+        """境界より左が元画像、右が処理後の 1 枚の画像を作る。処理中は元画像だけ。"""
+        left, right = self._views
+        if left is None:
+            return None
+        comp = left.copy()
+        if right is not None:
+            w, h = left.size
+            x = round(self.split * w)
+            comp.paste(right.crop((x, 0, w, h)), (x, 0))
+        return comp
+
+    def _render_compare(self):
+        """スライダー表示: 境界より左に元画像、右に処理後を描く。"""
+        c = self.compare
+        c.delete("all")
+        comp = self._compose()
+        if comp is None:
+            return
+        left, right = self._views
+        w, h = left.size
+        x = round(self.split * w)
+        self._photos[2] = ImageTk.PhotoImage(comp)
+        ox, oy = (c.winfo_width() - w) // 2, (c.winfo_height() - h) // 2
+        self._origin = (ox, oy)
+        c.create_image(ox, oy, anchor=tk.NW, image=self._photos[2])
+        if right is None:
+            return  # 処理中は元画像だけ表示する
+        lx, cy = ox + x, oy + h // 2
+        c.create_line(lx, oy, lx, oy + h, fill="white", width=2)
+        c.create_oval(lx - 14, cy - 14, lx + 14, cy + 14, fill="white", outline="gray")
+        c.create_text(lx, cy, text="◀▶", fill="black", font=("", 10))
+
+    def _on_drag(self, event):
+        """スライダー表示で、境界線をマウスの位置に動かす。"""
+        left = self._views[0]
+        if left is None:
+            return
+        self.split = min(max((event.x - self._origin[0]) / left.size[0], 0.0), 1.0)
+        self._render_compare()
 
     def _on_click(self, event):
         """拡大プレビューで、クリックした位置が中央に来るよう表示範囲を動かす。"""
         s = self._zoom_scale()
-        photo = self._photos.get(0)
-        if not s or photo is None:
+        if not s or self._crop is None:
             return
-        label = event.widget
-        # ラベル中央に画像が置かれているので、中央からのずれを元画像の画素数に直す
-        dx = (event.x - label.winfo_width() / 2) / s
-        dy = (event.y - label.winfo_height() / 2) / s
+        widget = event.widget
+        # 枠の中央に画像が置かれているので、中央からのずれを元画像の画素数に直す
+        dx = (event.x - widget.winfo_width() / 2) / s
+        dy = (event.y - widget.winfo_height() / 2) / s
         h, w = self.original.shape[:2]
-        cw, ch = min(w, PREVIEW_SIZE // s), min(h, PREVIEW_SIZE // s)
+        cw, ch = self._crop
         cx = min(max(self.center[0] * w + dx, cw / 2), w - cw / 2)
         cy = min(max(self.center[1] * h + dy, ch / 2), h - ch / 2)
         self.center = (cx / w, cy / h)
@@ -392,6 +488,15 @@ class App:
         state = tk.DISABLED if busy else tk.NORMAL
         self.save_btn.configure(state=state)
         self.save_all_btn.configure(state=state)
+
+
+def _to_pil(img) -> Image.Image:
+    """表示用に PIL 画像にする。透過部分は灰色の背景に重ねる。"""
+    pil = Image.fromarray(to_rgb(img))
+    if pil.mode == "RGBA":
+        bg = Image.new("RGBA", pil.size, (128, 128, 128, 255))
+        pil = Image.alpha_composite(bg, pil)
+    return pil.convert("RGB")
 
 
 def main():

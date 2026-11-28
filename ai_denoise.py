@@ -51,7 +51,10 @@ def _model(name: str, device: str) -> spandrel.ImageModelDescriptor:
         path = MODEL_DIR / MODELS[name]
         if not path.exists():
             raise ValueError(f"モデルファイルがありません: {path}（run.command で起動すると自動で取得します）")
-        _cache[key] = spandrel.ModelLoader().load_from_file(path).eval().to(device)
+        model = spandrel.ModelLoader().load_from_file(path)
+        if not isinstance(model, spandrel.ImageModelDescriptor):
+            raise ValueError(f"画像を変換するモデルではありません: {path}")
+        _cache[key] = model.eval().to(device)
     return _cache[key]
 
 
