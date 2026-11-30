@@ -32,6 +32,8 @@ JPEG / PNG 画像を開くと元画像と処理後の画像を並べて比べら
 
 ## 起動
 
+**すぐに使いたい場合**: [Releases](https://github.com/shinhei85/denoise-app/releases/latest) から Mac アプリ（Apple Silicon 専用）をダウンロードできます。Python のインストールはいりません。
+
 Finder で `run.command` をダブルクリックしてください。初回は必要なライブラリと AI モデル（約 270MB）を自動でダウンロードします。
 
 GitHub からダウンロードした場合は、先にターミナルで実行権限を付けてください。
